@@ -61,7 +61,7 @@ def setup(
     expected_tile_size: int = 32,
     expected_channels: int = 3,
     input_size: int = 224,
-    device: int | None = None,
+    device: int | str | None = None,
 ) -> tuple[Callable, dict]:
     """Build a CPCNNv1-style Keras backbone for feature extraction.
 
@@ -80,8 +80,9 @@ def setup(
     input_size : int
         Spatial size used to define the model's input. The model is functional
         and accepts variable HxW at inference, but we declare a default.
-    device : int | None
-        CUDA device index. ``None`` → GPU:0 if a GPU is visible, else CPU.
+    device : int | str | None
+        CUDA device index or TensorFlow device string. ``None`` selects GPU:0
+        when visible and otherwise CPU.
     """
     key = backbone.lower()
     if key not in _SUPPORTED_BACKBONES:
@@ -94,24 +95,38 @@ def setup(
     # ImageNet weights require 3 channels.
     if weights == "imagenet" and expected_channels != 3:
         raise ValueError(
-            "ImageNet weights require expected_channels=3; got "
-            f"{expected_channels}."
+            f"ImageNet weights require expected_channels=3; got {expected_channels}."
         )
 
-    if weights is not None and weights not in ("imagenet",) and not os.path.exists(weights):
-        # Treat unknown string as "no weights" to keep smoke tests resilient.
-        weights = None
+    if weights is not None and weights != "imagenet" and not os.path.exists(weights):
+        raise FileNotFoundError(f"Checkpoint does not exist: {weights}")
 
     gpus = tf.config.list_physical_devices("GPU")
-    if gpus:
-        idx = 0 if device is None else int(device)
+    if device is None:
+        device_spec = "/GPU:0" if gpus else "/CPU:0"
+    elif isinstance(device, int):
+        if not gpus:
+            raise RuntimeError(f"GPU:{device} was requested but TensorFlow sees no GPU")
+        device_spec = f"/GPU:{device}"
+    else:
+        normalized = device.lower().replace("/", "")
+        if normalized in {"cpu", "cpu:0"}:
+            device_spec = "/CPU:0"
+        elif normalized.startswith(("cuda:", "gpu:")):
+            idx = int(normalized.split(":", maxsplit=1)[1])
+            if not gpus:
+                raise RuntimeError(
+                    f"GPU:{idx} was requested but TensorFlow sees no GPU"
+                )
+            device_spec = f"/GPU:{idx}"
+        else:
+            raise ValueError(f"Unsupported device {device!r}")
+    if device_spec.startswith("/GPU:"):
+        idx = int(device_spec.rsplit(":", maxsplit=1)[1])
         if idx >= len(gpus):
             raise ValueError(
                 f"device={idx} out of range; only {len(gpus)} GPU(s) visible to TF"
             )
-        device_spec = f"/GPU:{idx}"
-    else:
-        device_spec = "/CPU:0"
 
     with tf.device(device_spec):
         if weights in (None, "imagenet"):
@@ -170,9 +185,7 @@ def process(
     Final shape is ``(N, feature_dim · ceil(C/3))``.
     """
     if pixels.ndim != 5:
-        raise ValueError(
-            f"Expected NCZYX (5D) array, got shape {pixels.shape}"
-        )
+        raise ValueError(f"Expected NCZYX (5D) array, got shape {pixels.shape}")
     _, _, _, *input_yx = pixels.shape
     validate_input_shape(input_yx, expected_tile_size)
 
